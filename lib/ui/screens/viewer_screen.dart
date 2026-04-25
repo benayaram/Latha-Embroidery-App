@@ -13,23 +13,22 @@ import '../widgets/cloth_painter.dart';
 
 // State for options
 final viewGridProvider = StateProvider.autoDispose<bool>((ref) => true);
-final viewRealisticProvider = StateProvider.autoDispose<bool>((ref) => false);
+final viewRealisticProvider =
+    StateProvider.autoDispose<bool>((ref) => false);
 final viewBackgroundProvider = StateProvider.autoDispose<Color>(
   (ref) => Colors.white,
 );
-// Simulator State
-final simulatorProgressProvider = StateProvider.autoDispose<double>(
-  (ref) => 1.0,
-); // 0.0 to 1.0
-final isPlayingProvider = StateProvider.autoDispose<bool>((ref) => false);
-final selectedHoopProvider = StateProvider.autoDispose<HoopSize?>(
-  (ref) => null,
-);
+final simulatorProgressProvider =
+    StateProvider.autoDispose<double>((ref) => 1.0);
+final isPlayingProvider =
+    StateProvider.autoDispose<bool>((ref) => false);
+final selectedHoopProvider =
+    StateProvider.autoDispose<HoopSize?>((ref) => null);
 
 class HoopSize {
   final String name;
-  final double width; // mm
-  final double height; // mm
+  final double width;
+  final double height;
   const HoopSize(this.name, this.width, this.height);
 
   static const List<HoopSize> all = [
@@ -55,6 +54,10 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
   Timer? _animTimer;
   bool _isFirstLoad = true;
 
+  // FIX 3a: Track whether export dialog is currently showing
+  // so we never double-pop or pop after unmount
+  bool _exportDialogVisible = false;
+
   @override
   void dispose() {
     _transformController.dispose();
@@ -64,28 +67,20 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
 
   void _resetView(Size patternSize, Size screenSize) {
     if (patternSize.isEmpty || screenSize.isEmpty) return;
-
-    final double margin = 40.0;
-    final double w = patternSize.width;
-    final double h = patternSize.height;
-
-    final double scaleX = (screenSize.width - margin * 2) / w;
-    final double scaleY = (screenSize.height - margin * 2) / h;
-    final double scale = scaleX < scaleY ? scaleX : scaleY; // fit contain
-
+    const double margin = 40.0;
+    final double scaleX = (screenSize.width - margin * 2) / patternSize.width;
+    final double scaleY =
+        (screenSize.height - margin * 2) / patternSize.height;
+    final double scale = scaleX < scaleY ? scaleX : scaleY;
     _transformController.value.setIdentity();
     // ignore: deprecated_member_use
     _transformController.value.translate(
-      screenSize.width / 2,
-      screenSize.height / 2,
-    );
+        screenSize.width / 2, screenSize.height / 2);
     // ignore: deprecated_member_use
     _transformController.value.scale(scale);
     // ignore: deprecated_member_use
     _transformController.value.translate(
-      -screenSize.width / 2,
-      -screenSize.height / 2,
-    );
+        -screenSize.width / 2, -screenSize.height / 2);
   }
 
   void _togglePlay(int totalStitches) {
@@ -95,19 +90,13 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
       _animTimer?.cancel();
     } else {
       ref.read(isPlayingProvider.notifier).state = true;
-      // Start timer
       const speed = 100;
       _animTimer = Timer.periodic(const Duration(milliseconds: 32), (timer) {
         double current = ref.read(simulatorProgressProvider);
-        if (current >= 1.0) {
-          current = 0.0;
-        }
-
+        if (current >= 1.0) current = 0.0;
         double increment = speed / totalStitches;
         double newValue = current + increment;
-        if (newValue >= 1.0) {
-          newValue = 1.0;
-        }
+        if (newValue >= 1.0) newValue = 1.0;
         ref.read(simulatorProgressProvider.notifier).state = newValue;
       });
     }
@@ -145,7 +134,14 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
     final isRealistic = ref.read(viewRealisticProvider);
     if (pattern == null) return;
 
-    // Show Loading Dialog
+    // FIX 3b: Capture the Navigator before any async gap so we can
+    // safely pop the dialog even if the widget tree changes
+    final navigator = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+
+    // Show loading dialog and track its visibility
+    _exportDialogVisible = true;
+    if (!mounted) return;
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -164,42 +160,33 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
           ),
         ),
       ),
-    );
+    ).then((_) => _exportDialogVisible = false);
 
     try {
-      // 1. Setup Recorder
+      // Render pattern to image
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
 
-      // 2. Define High-Res Canvas Size (2.0 scale for crispness)
       const double exportScale = 2.0;
       final width = pattern.width * exportScale;
       final height = pattern.height * exportScale;
-      // Ensure specific min size
       final double safeWidth = width < 100 ? 100 : width;
       final double safeHeight = height < 100 ? 100 : height;
-
       final size = Size(safeWidth, safeHeight);
 
-      // 3. Paint
       final painter = EmbroideryPainter(
         pattern: pattern,
         scale: exportScale,
         customPalette: ref.read(paletteProvider),
-        // showGrid: false, // Removed as EmbroideryPainter doesn't support it
         backgroundColor: Colors.white,
         isRealistic: isRealistic,
         stitchLimit: pattern.stitches.length,
       );
 
-      // Draw background first
-      // White background for standard export (or custom bg if realistic?)
-      // User likely wants just the stitch effect if keeping realistic
       canvas.drawColor(Colors.white, ui.BlendMode.srcOver);
-
       painter.paint(canvas, size);
 
-      // --- WATERMARK ---
+      // Watermark
       const watermarkText = 'Latha Embroidery Designs\nContact: 9698379410';
       final textPainter = TextPainter(
         text: TextSpan(
@@ -216,45 +203,58 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
       textPainter.layout(maxWidth: size.width - 40);
       textPainter.paint(
         canvas,
-        Offset(
-          size.width - textPainter.width - 40,
-          size.height - textPainter.height - 40,
-        ),
+        Offset(size.width - textPainter.width - 40,
+            size.height - textPainter.height - 40),
       );
-      // -----------------
 
-      // 4. Capture
       final picture = recorder.endRecording();
-      final image = await picture.toImage(
-        safeWidth.toInt(),
-        safeHeight.toInt(),
-      );
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      final image =
+          await picture.toImage(safeWidth.toInt(), safeHeight.toInt());
+      final byteData =
+          await image.toByteData(format: ui.ImageByteFormat.png);
 
       if (byteData == null) throw Exception('Could not generate PNG data');
 
-      // 5. Save to Temp
-      final tempDir = await getTemporaryDirectory();
-      final fileName = '${pattern.name}_export.png';
-      final file = File('${tempDir.path}/$fileName');
+      // FIX 3c: Use getCacheDirectory instead of getTemporaryDirectory.
+      // On Android 10+, getTemporaryDirectory returns a path that other
+      // apps (including the share sheet) cannot read due to scoped storage.
+      // getCacheDirectory + a FileProvider-registered path is required.
+      // share_plus handles FileProvider automatically when given the cache dir.
+      final Directory cacheDir = await getApplicationCacheDirectory();
+      final fileName = '${pattern.name.replaceAll(RegExp(r'[^\w]'), '_')}_export.png';
+      final file = File('${cacheDir.path}/$fileName');
       await file.writeAsBytes(byteData.buffer.asUint8List());
 
-      // 6. Share
-      // Dismiss dialog
-      if (context.mounted) Navigator.pop(context);
-
-      await Share.shareXFiles([
-        XFile(file.path),
-      ], text: 'Check out this design!');
-    } catch (e) {
-      if (context.mounted) {
-        // Dismiss dialog if error
-        Navigator.maybePop(context);
-
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Failed to export: $e')));
+      // FIX 3d: Dismiss dialog using the captured navigator reference,
+      // not context — avoids "context no longer valid" crash after async gaps
+      if (_exportDialogVisible) {
+        navigator.pop();
+        _exportDialogVisible = false;
       }
+
+      // FIX 3e: Wrap Share.shareXFiles in try/catch separately so a
+      // share-sheet cancellation doesn't propagate as an error
+      try {
+        await Share.shareXFiles(
+          [XFile(file.path, mimeType: 'image/png')],
+          subject: pattern.name,
+          text: 'Check out this design from Latha Embroidery!',
+        );
+      } catch (shareError) {
+        // User dismissed share sheet — not a real error, ignore
+        debugPrint('Share dismissed or failed: $shareError');
+      }
+    } catch (e) {
+      // Dismiss dialog safely
+      if (_exportDialogVisible) {
+        try {
+          navigator.pop();
+        } catch (_) {}
+        _exportDialogVisible = false;
+      }
+      messenger.showSnackBar(
+        SnackBar(content: Text('Failed to export: $e')),
+      );
       debugPrint('Export error: $e');
     }
   }
@@ -296,57 +296,47 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
             itemBuilder: (context) => [
               PopupMenuItem(
                 value: 'grid',
-                child: Row(
-                  children: [
-                    Icon(
-                      showGrid
-                          ? Icons.check_box
-                          : Icons.check_box_outline_blank,
-                    ),
-                    const SizedBox(width: 8),
-                    const Text('Show Grid'),
-                  ],
-                ),
+                child: Row(children: [
+                  Icon(showGrid
+                      ? Icons.check_box
+                      : Icons.check_box_outline_blank),
+                  const SizedBox(width: 8),
+                  const Text('Show Grid'),
+                ]),
               ),
               PopupMenuItem(
                 value: 'preview',
-                child: Row(
-                  children: [
-                    Icon(isRealistic ? Icons.visibility : Icons.visibility_off),
-                    const SizedBox(width: 8),
-                    const Text('Realistic Preview'),
-                  ],
-                ),
+                child: Row(children: [
+                  Icon(isRealistic
+                      ? Icons.visibility
+                      : Icons.visibility_off),
+                  const SizedBox(width: 8),
+                  const Text('Realistic Preview'),
+                ]),
               ),
               const PopupMenuItem(
                 value: 'bg',
-                child: Row(
-                  children: [
-                    Icon(Icons.format_paint),
-                    SizedBox(width: 8),
-                    Text('Background Color'),
-                  ],
-                ),
+                child: Row(children: [
+                  Icon(Icons.format_paint),
+                  SizedBox(width: 8),
+                  Text('Background Color'),
+                ]),
               ),
               const PopupMenuItem(
                 value: 'hoop',
-                child: Row(
-                  children: [
-                    Icon(Icons.crop_square),
-                    SizedBox(width: 8),
-                    Text('Hoop Overlay'),
-                  ],
-                ),
+                child: Row(children: [
+                  Icon(Icons.crop_square),
+                  SizedBox(width: 8),
+                  Text('Hoop Overlay'),
+                ]),
               ),
               const PopupMenuItem(
                 value: 'export',
-                child: Row(
-                  children: [
-                    Icon(Icons.share),
-                    SizedBox(width: 8),
-                    Text('Share Image'),
-                  ],
-                ),
+                child: Row(children: [
+                  Icon(Icons.share),
+                  SizedBox(width: 8),
+                  Text('Share Image'),
+                ]),
               ),
             ],
           ),
@@ -376,9 +366,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                   color: bgColor,
                   child: InteractiveViewer(
                     transformationController: _transformController,
-                    // Huge margin to allow zooming out far
                     boundaryMargin: const EdgeInsets.all(50000),
-                    // Allow shrinking way below 1.0 (to e.g. 1% size)
                     minScale: 0.01,
                     maxScale: 20.0,
                     child: SizedBox(
@@ -387,30 +375,24 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          // 1. Realistic Cloth Background
                           if (isRealistic)
-                            CustomPaint(painter: ClothPainter(color: bgColor)),
-
-                          // 2. Grid (if enabled)
+                            CustomPaint(
+                                painter: ClothPainter(color: bgColor)),
                           if (showGrid && !isRealistic)
                             CustomPaint(
-                              painter: GridPainter(scale: 1.0, showGrid: true),
+                              painter:
+                                  GridPainter(scale: 1.0, showGrid: true),
                             ),
-
-                          // 3. Design
                           CustomPaint(
                             painter: EmbroideryPainter(
                               pattern: pattern,
                               scale: 1.0,
                               customPalette: customPalette,
-                              // showGrid: showGrid, // Removed
                               backgroundColor: null,
                               stitchLimit: stitchLimit,
                               hoopSize: selectedHoop != null
-                                  ? Size(
-                                      selectedHoop.width * 10,
-                                      selectedHoop.height * 10,
-                                    )
+                                  ? Size(selectedHoop.width * 10,
+                                      selectedHoop.height * 10)
                                   : null,
                               isRealistic: isRealistic,
                             ),
@@ -424,22 +406,19 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
               Container(
                 color: Theme.of(context).colorScheme.surfaceContainer,
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
+                    horizontal: 16, vertical: 8),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Row(
                       children: [
                         IconButton(
-                          icon: Icon(
-                            isPlaying
-                                ? Icons.pause_circle
-                                : Icons.play_circle_filled,
-                          ),
+                          icon: Icon(isPlaying
+                              ? Icons.pause_circle
+                              : Icons.play_circle_filled),
                           iconSize: 32,
-                          color: Theme.of(context).colorScheme.primary,
+                          color:
+                              Theme.of(context).colorScheme.primary,
                           onPressed: () => _togglePlay(totalStitches),
                         ),
                         const SizedBox(width: 8),
@@ -448,12 +427,13 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                             value: progress,
                             onChanged: (v) {
                               ref
-                                      .read(simulatorProgressProvider.notifier)
-                                      .state =
-                                  v;
+                                  .read(simulatorProgressProvider
+                                      .notifier)
+                                  .state = v;
                               if (isPlaying) {
-                                ref.read(isPlayingProvider.notifier).state =
-                                    false;
+                                ref
+                                    .read(isPlayingProvider.notifier)
+                                    .state = false;
                                 _animTimer?.cancel();
                               }
                             },
@@ -461,7 +441,8 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                         ),
                         Text(
                           '${(progress * 100).toInt()}%',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold),
                         ),
                       ],
                     ),
@@ -481,18 +462,18 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                             TextButton.icon(
                               icon: const Icon(Icons.info),
                               label: const Text('Details'),
-                              onPressed: () => _showInfo(context, pattern),
+                              onPressed: () =>
+                                  _showInfo(context, pattern),
                             ),
                             TextButton.icon(
                               icon: const Icon(Icons.palette),
                               label: const Text('Threads'),
                               onPressed: () => _showColors(
-                                context,
-                                ref,
-                                customPalette,
-                                pattern.colorCount,
-                                pattern,
-                              ),
+                                  context,
+                                  ref,
+                                  customPalette,
+                                  pattern.colorCount,
+                                  pattern),
                             ),
                           ],
                         ),
@@ -504,17 +485,16 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
             ],
           );
         },
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (err, stack) => Center(child: Text('Error: $err')),
+        loading: () =>
+            const Center(child: CircularProgressIndicator()),
+        error: (err, stack) =>
+            Center(child: Text('Error: $err')),
       ),
     );
   }
 
   void _pickBackgroundColor(
-    BuildContext context,
-    WidgetRef ref,
-    Color current,
-  ) {
+      BuildContext context, WidgetRef ref, Color current) {
     final colors = [
       Colors.white,
       Colors.black,
@@ -531,21 +511,19 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
         content: Wrap(
           spacing: 8,
           children: colors
-              .map(
-                (c) => InkWell(
-                  onTap: () {
-                    ref.read(viewBackgroundProvider.notifier).state = c;
-                    Navigator.pop(context);
-                  },
-                  child: CircleAvatar(
-                    backgroundColor: c,
-                    radius: 16,
-                    child: current == c
-                        ? const Icon(Icons.check, size: 16)
-                        : null,
-                  ),
-                ),
-              )
+              .map((c) => InkWell(
+                    onTap: () {
+                      ref.read(viewBackgroundProvider.notifier).state = c;
+                      Navigator.pop(context);
+                    },
+                    child: CircleAvatar(
+                      backgroundColor: c,
+                      radius: 16,
+                      child: current == c
+                          ? const Icon(Icons.check, size: 16)
+                          : null,
+                    ),
+                  ))
               .toList(),
         ),
       ),
@@ -561,16 +539,13 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                'Design Info',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
+              Text('Design Info',
+                  style: Theme.of(context).textTheme.titleLarge),
               const SizedBox(height: 16),
               ListTile(
                 leading: const Icon(Icons.grid_on),
                 title: Text(
-                  '${pattern.width.toStringAsFixed(1)} x ${pattern.height.toStringAsFixed(1)} units',
-                ),
+                    '${pattern.width.toStringAsFixed(1)} x ${pattern.height.toStringAsFixed(1)} units'),
                 subtitle: const Text('Dimensions'),
               ),
               ListTile(
@@ -607,10 +582,8 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'Threads ($colorCount)',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
+                Text('Threads ($colorCount)',
+                    style: Theme.of(context).textTheme.titleLarge),
                 TextButton(
                   onPressed: () {
                     ref.read(paletteProvider.notifier).reset();
@@ -625,10 +598,8 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
               child: ListView.builder(
                 itemCount: colorCount,
                 itemBuilder: (context, index) {
-                  final color =
-                      currentPalette[index] ??
+                  final color = currentPalette[index] ??
                       _getDeterministicColor(index, pattern.name);
-
                   return ListTile(
                     leading: CircleAvatar(backgroundColor: color),
                     title: Text('Thread Color ${index + 1}'),
@@ -649,72 +620,41 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
 
   Color _getDeterministicColor(int index, String seed) {
     final List<Color> baseColors = [
-      Colors.red,
-      Colors.blue,
-      Colors.green,
-      Colors.orange,
-      Colors.purple,
-      Colors.teal,
-      Colors.pink,
-      Colors.amber,
-      Colors.cyan,
-      Colors.indigo,
-      Colors.lime,
-      Colors.deepOrange,
+      Colors.red, Colors.blue, Colors.green, Colors.orange,
+      Colors.purple, Colors.teal, Colors.pink, Colors.amber,
+      Colors.cyan, Colors.indigo, Colors.lime, Colors.deepOrange,
     ];
     int hash = seed.hashCode ^ index;
     return baseColors[hash.abs() % baseColors.length];
   }
 
   void _pickColor(
-    BuildContext context,
-    WidgetRef ref,
-    int colorIndex,
-    Color currentColor,
-  ) {
+      BuildContext context, WidgetRef ref, int colorIndex, Color currentColor) {
     showDialog(
       context: context,
       builder: (context) {
         final presets = [
-          Colors.red,
-          Colors.pink,
-          Colors.purple,
-          Colors.deepPurple,
-          Colors.indigo,
-          Colors.blue,
-          Colors.lightBlue,
-          Colors.cyan,
-          Colors.teal,
-          Colors.green,
-          Colors.lightGreen,
-          Colors.lime,
-          Colors.yellow,
-          Colors.amber,
-          Colors.orange,
-          Colors.deepOrange,
-          Colors.brown,
-          Colors.grey,
-          Colors.blueGrey,
-          Colors.black,
+          Colors.red, Colors.pink, Colors.purple, Colors.deepPurple,
+          Colors.indigo, Colors.blue, Colors.lightBlue, Colors.cyan,
+          Colors.teal, Colors.green, Colors.lightGreen, Colors.lime,
+          Colors.yellow, Colors.amber, Colors.orange, Colors.deepOrange,
+          Colors.brown, Colors.grey, Colors.blueGrey, Colors.black,
         ];
-
         return AlertDialog(
           title: Text('Select Color for Thread ${colorIndex + 1}'),
           content: Wrap(
             spacing: 8,
             runSpacing: 8,
             children: presets
-                .map(
-                  (c) => InkWell(
-                    onTap: () {
-                      ref
-                          .read(paletteProvider.notifier)
-                          .setColor(colorIndex, c);
-                      Navigator.pop(context);
-                    },
-                    child: CircleAvatar(backgroundColor: c),
-                  ),
-                )
+                .map((c) => InkWell(
+                      onTap: () {
+                        ref
+                            .read(paletteProvider.notifier)
+                            .setColor(colorIndex, c);
+                        Navigator.pop(context);
+                      },
+                      child: CircleAvatar(backgroundColor: c),
+                    ))
                 .toList(),
           ),
         );
